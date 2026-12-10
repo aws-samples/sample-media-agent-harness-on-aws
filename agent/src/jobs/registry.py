@@ -340,7 +340,7 @@ class JobRegistry:
         Conditional on the current status being one of
         :data:`ACTIVE_STATUSES`. Sets ``status``, ``terminalAt``,
         ``updatedAt``, and ``ttl = epoch_now + RETENTION_SECONDS``;
-        optionally sets ``lastError`` when supplied. REMOVEs
+        sets ``lastError`` when supplied (and REMOVEs it on a SUCCEEDED settle without one). REMOVEs
         ``pollPartition`` (so the row drops out of the polling
         worker's GSI) and ``consecutiveErrors`` (so the error counter
         is cleared on terminal transition, per the design's
@@ -369,10 +369,12 @@ class JobRegistry:
             set_clauses.append("lastError = :err")
             expr_values[":err"] = error
 
-        update_expression = (
-            "SET " + ", ".join(set_clauses)
-            + " REMOVE pollPartition, consecutiveErrors"
-        )
+        # A success with no error of its own keeps none: an earlier read's lastError (the worker's "no recognisable
+        # status field" or "not a job's answer" while the job ran) would otherwise stay on a made job. The worker's
+        # settle writes it NULL.
+        removes = ["pollPartition", "consecutiveErrors"] + (
+            ["lastError"] if status == "SUCCEEDED" and error is None else [])
+        update_expression = "SET " + ", ".join(set_clauses) + " REMOVE " + ", ".join(removes)
 
         try:
             self._table.update_item(

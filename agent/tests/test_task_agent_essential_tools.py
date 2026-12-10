@@ -68,3 +68,34 @@ def test_no_duplicate_when_both_already_present(monkeypatch):
         [ART, CI, GW], ["artifact", "code_interpreter", "some_gw"], principal=None
     )
     assert out.count(CI) == 1 and out.count(ART) == 1 and GW in out
+
+
+def test_a_plan_step_can_read_its_upstream_steps_full_output(monkeypatch):
+    # The chainer tells every plan step to read an upstream step's FULL output "with read_result_files"
+    # (plan-chainer _dependency_injection_text). A step that named a narrower tool list had no such tool and failed
+    # for want of the job ids that were only in the full output (customer install 2026-11-24).
+    read = object()
+    monkeypatch.setattr(ta, "_BUILTINS", {"artifact": ART, "code_interpreter": CI, "read_result_files": read})
+    assert read in ta._ensure_essential_builtins([GW], ["some_gw"], principal=None, plan_node=True)
+    # Never on the external path, and an ordinary dispatch is unchanged.
+    assert read not in ta._ensure_essential_builtins([GW], ["some_gw"], principal={"issuer": "i", "sub": "s"},
+                                                     plan_node=True)
+    assert read not in ta._ensure_essential_builtins([GW], ["some_gw"], principal=None)
+    # No duplicate when the planner already named it.
+    assert ta._ensure_essential_builtins([GW, read], ["some_gw", "read_result_files"], principal=None,
+                                         plan_node=True).count(read) == 1
+
+
+def test_the_plan_node_path_asks_for_the_plan_step_builtins():
+    # _execute_plan_node is the one caller that is a plan step; it must say so, or the guarantee above never runs.
+    import inspect
+
+    src = inspect.getsource(ta._execute_plan_node)
+    assert "_ensure_essential_builtins(" in src and "plan_node=True" in src
+
+
+def test_the_chainer_still_names_read_result_files():
+    # The instruction this guarantee exists for: if the chainer stops naming the tool, revisit both.
+    from pathlib import Path
+    chainer = Path(__file__).resolve().parents[2] / "infra" / "lib" / "lambdas" / "plan-chainer" / "handler.py"
+    assert "Read it with read_result_files" in chainer.read_text()

@@ -567,12 +567,17 @@ def _artifact_input_prefix(session_id: str = "") -> str:
 
 
 @tool
-def artifact(operation: str, key: str = "", data_b64: str = "", content_type: str = "", source_uri: str = "") -> str:
+def artifact(operation: str, key: str = "", data_b64: str = "", content_type: str = "", source_uri: str = "",
+             text: str = "") -> str:
     """Manage files in shared S3 storage.
     Args:
         operation: One of 'upload', 'adopt', 'import', 'download', or 'list'.
         key: Filename only — do NOT include any path prefix like 'artifacts/'. Just the bare filename, e.g. 'report.pdf' or 'chart.png'. The storage prefix is added automatically. For 'import' this is the OPTIONAL destination filename (defaults to the source basename).
-        data_b64: Base64-encoded file content — for TINY inline files only (< ~12 KB). For
+        text: For 'upload' of a TEXT file (a note, a hand-off, Markdown, JSON, CSV): its content as plain
+            UTF-8, written as it is — never base64-encode text by hand. Up to 32768 characters; for longer
+            text point to files by their s3:// key instead of copying them, or split it into several files.
+            Never together with data_b64.
+        data_b64: Base64-encoded file content — for TINY inline binary files only (< ~12 KB). For
             anything larger, and ALWAYS for a file code_interpreter produced (games, apps, HTML,
             PDFs, charts, data exports), do NOT use this — the model would have to emit every byte
             as output tokens, which blows the output-token limit and can corrupt the file. Instead,
@@ -600,6 +605,7 @@ def artifact(operation: str, key: str = "", data_b64: str = "", content_type: st
     permanently). Prefer this over uploading big files with data_b64 or
     presigning S3 URLs yourself.
     """
+    import artifact_text
     from render.types import mime_for
     prefix = _artifact_output_prefix()
     # Robustly strip ANY leading copy of our known prefixes so the prefix is never DOUBLED. A key
@@ -627,6 +633,10 @@ def artifact(operation: str, key: str = "", data_b64: str = "", content_type: st
         operation = "import"
     if operation == "upload":
         full_key = f"{prefix}{key}"
+        # Plain text (a note, JSON, Markdown) is written as it is: bounded, and never with data_b64.
+        refused = artifact_text.upload_text_error(text, data_b64, S3_BUCKET, full_key)
+        if refused:
+            return refused
         # Backstop against the output-token loop: base64-relaying a sizeable file makes the MODEL
         # emit every byte as tool-call output, which for a large file exceeds max_tokens and never
         # completes (the constant "stopped at the output token limit" loop). Reject an oversized
@@ -636,14 +646,18 @@ def artifact(operation: str, key: str = "", data_b64: str = "", content_type: st
         if len(data_b64 or "") > _MAX_INLINE_UPLOAD_B64_CHARS:
             return json.dumps({"error": (
                 "INLINE_UPLOAD_TOO_LARGE: do NOT base64-relay this file — it blows the output-token "
-                "limit and can corrupt on transcription. From code_interpreter, write it to "
+                "limit and can corrupt on transcription. " + artifact_text.BASE64_TEXT_HINT + "From code_interpreter, write it to "
                 f"s3://{S3_BUCKET}/{full_key} via boto3 (import boto3; boto3.client('s3')."
                 f"put_object(Bucket='{S3_BUCKET}', Key='{full_key}', Body=<bytes>)), then call "
                 f"artifact(operation='adopt', key='{key}') to get the permanent URL. This is the "
                 "required path for any code_interpreter-produced file.")})
-        if not content_type:
-            content_type = mime_for(key) or "application/octet-stream"
-        s3_client.put_object(Bucket=S3_BUCKET, Key=full_key, Body=base64.b64decode(data_b64), ContentType=content_type)
+        if text:
+            body = text.encode("utf-8")
+            content_type = content_type or mime_for(key) or artifact_text.DEFAULT_TEXT_CONTENT_TYPE
+        else:
+            body = base64.b64decode(data_b64)
+            content_type = content_type or mime_for(key) or "application/octet-stream"
+        s3_client.put_object(Bucket=S3_BUCKET, Key=full_key, Body=body, ContentType=content_type)
         if ARTIFACTS_DOMAIN:
             url = f"https://{ARTIFACTS_DOMAIN}/{full_key}"
         else:

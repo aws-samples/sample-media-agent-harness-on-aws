@@ -103,3 +103,22 @@ def test_the_watchdog_still_fails_closed_on_a_read_error(monkeypatch):
             raise RuntimeError("ddb down")
     monkeypatch.setattr(pc, "_job_table", _Boom([]))
     assert pc._node_has_inflight_registered_job("a", PID, "recast", 600) is True
+
+
+STEMS = "arn:aws:states:us-west-2:1:execution:m2cv6-x-audio-stem:run-1"
+SHOTS = "arn:aws:states:us-west-2:1:execution:m2cv6-x-shot-segmentation:run-1"
+DIAR = "arn:aws:states:us-west-2:1:execution:m2cv6-x-speech-diarization:run-1"
+
+
+def test_a_dep_whose_row_names_one_settled_sfn_job_still_waits_for_the_others_its_step_started(monkeypatch):
+    """Customer install 2026-11-24 (plan m2c10spots), the redesign line's ce01c697: a start step submitted stems,
+    shots and diarize; its row named only the stems execution, which settled in 15 s, and there the enrich step was
+    dispatched while shots and diarize still ran. Staging's gate asks the registry for every completed dep, row job or
+    not, so it waits; this pins it."""
+    row = {"job_id": STEMS}
+    running = _Registry([_job(STEMS, "SUCCEEDED"), _job(SHOTS, "RUNNING"), _job(DIAR, "RUNNING")])
+    assert _run(monkeypatch, running, row) == []
+    one_left = _Registry([_job(STEMS, "SUCCEEDED"), _job(SHOTS, "SUCCEEDED"), _job(DIAR, "RUNNING")])
+    assert _run(monkeypatch, one_left, row) == []
+    done = _Registry([_job(STEMS, "SUCCEEDED"), _job(SHOTS, "SUCCEEDED"), _job(DIAR, "SUCCEEDED")])
+    assert _run(monkeypatch, done, row) == ["assemble"]

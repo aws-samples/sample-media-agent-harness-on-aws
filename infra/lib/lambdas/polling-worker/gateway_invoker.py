@@ -43,12 +43,17 @@ from urllib.parse import urlencode
 import boto3
 from boto3.dynamodb.conditions import Key
 
+# The one reading of an MCP tool result's object, shared with the plan chainer through the result-resolution
+# layer (mounted at /opt/python), as result_resolution is.
+from mcp_answer import answer_payload
+
 logger = logging.getLogger(__name__)
 
 # Same partition value as the runtime's gateway registry — matches the
 # constant ``GATEWAY_PK`` in ``agent/src/gateway_registry.py``. Inlined
 # here to keep this Lambda independent of the agent package.
 _GATEWAY_PK = "GATEWAY#REGISTERED"
+
 
 # Machine client used to reach a ``user_jwt`` gateway. The gateway's authorizer
 # admits this client (it is in allowedClients); WHOSE job is being polled comes
@@ -515,26 +520,14 @@ def invoke_status_tool(
             f"MCP tools/call response missing result dict: {call_body!r}"
         )
 
-    # MCP ``tools/call`` results carry ``content`` as a list of typed
-    # blocks. Status tools by convention return a single ``text`` block
-    # whose body is JSON; parse it so ``reconcile`` can read the
-    # ``status`` field directly. If the tool returns the result as a
-    # ``structuredContent`` field instead (newer MCP), prefer that.
-    if isinstance(result.get("structuredContent"), dict):
-        return result["structuredContent"]
-
-    content = result.get("content")
-    if isinstance(content, list):
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "text" and isinstance(block.get("text"), str):
-                try:
-                    parsed = json.loads(block["text"])
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if isinstance(parsed, dict):
-                    return parsed
+    # MCP ``tools/call`` results carry ``content`` as a list of typed blocks; status tools by convention return a
+    # ``text`` block whose body is JSON, and newer servers a ``structuredContent`` object too. Read BOTH levels
+    # (answer_payload): fal's check_job (since its media viewer, 2026-11-06) carries its status only in the text, and a
+    # structuredContent with none, which taken whole struck every finished fal job with "no recognisable status field;
+    # keys=[assets, endpoint_id, job_presentation, request_id]".
+    payload = answer_payload(result)
+    if payload is not None:
+        return payload
 
     # No structured content and no JSON-shaped text block. Surface the
     # raw result so the caller can decide whether the missing

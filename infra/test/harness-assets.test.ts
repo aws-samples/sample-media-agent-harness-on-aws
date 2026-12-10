@@ -3,6 +3,9 @@
  * Run: `npx ts-node test/harness-assets.test.ts` (node:assert, no framework — like the other infra tests).
  */
 import * as assert from 'node:assert/strict';
+import * as fs from 'fs';
+import * as path from 'path';
+import { BASE_IMAGES } from '../lib/distribution/base-images';
 import * as cdk from 'aws-cdk-lib';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
@@ -98,5 +101,35 @@ assert.equal(repos.filter(([, r]) => JSON.stringify(r.Properties.RepositoryPolic
   assert.equal(b2.uiImage, undefined); assert.equal(b2.uiSource, undefined); assert.equal(b2.graphImage, undefined); assert.equal(b2.ffmpegBuild, undefined);
   const t2 = app2.synth().getStackArtifact(s2.artifactId).template;
   assert.equal(Object.values<any>(t2.Resources).filter((r) => r.Type === 'AWS::CodeBuild::Project').length, 1);
+}
+// Base images are pinned by full tag AND digest, and the Dockerfiles' own defaults (what CI's kaniko
+// builds use, with no --build-arg) are the same pins as the in-stack builds pass.
+{
+  const repoRoot = path.resolve(__dirname, '../..');
+  const pinned = /^public\.ecr\.aws\/[a-z0-9/_.-]+:[A-Za-z0-9._-]*\d+\.\d+[A-Za-z0-9._-]*@sha256:[a-f0-9]{64}$/;
+  for (const [name, image] of Object.entries(BASE_IMAGES)) {
+    assert.match(image, pinned, `${name} must be <repo>:<full version tag>@sha256:<digest>`);
+  }
+  const defaults: Array<[string, RegExp, string]> = [
+    ['ui/proxy.Dockerfile', /^ARG BASE_IMAGE=(\S+)$/m, BASE_IMAGES.node22],
+    ['agent/capability.Dockerfile', /^ARG BASE_IMAGE=(\S+)$/m, BASE_IMAGES.python313],
+    ['agent/graph.Dockerfile', /^ARG BASE_IMAGE=(\S+)$/m, BASE_IMAGES.python312],
+    ['infra/lib/distribution/ffmpeg/Dockerfile', /^FROM (\S+) AS build$/m, BASE_IMAGES.amazonlinux2023],
+  ];
+  for (const [file, pattern, expected] of defaults) {
+    const found = fs.readFileSync(path.join(repoRoot, file), 'utf-8').match(pattern)?.[1];
+    assert.equal(found, expected, `${file}'s base image must equal base-image-pins.json`);
+  }
+  for (const s of specs) {
+    for (const ref of s.match(/public\.ecr\.aws\/\S+/g) ?? []) {
+      assert.ok((Object.values(BASE_IMAGES) as string[]).includes(ref.replace(/["']$/, '')), `unpinned image in a buildspec: ${ref}`);
+    }
+  }
+  // The CI jobs that verify what ships run in the shipped base.
+  const ci = fs.readFileSync(path.join(repoRoot, '.gitlab-ci.yml'), 'utf-8');
+  for (const [job, expected] of [['test:agent-deploy-deps', BASE_IMAGES.python313], ['test:graph', BASE_IMAGES.python312]]) {
+    const body = ci.split(new RegExp(`^${job}:\\n`, 'm'))[1]?.split(/^\S/m)[0] ?? '';
+    assert.match(body, new RegExp(`^  image: ${expected.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`, 'm'), `${job} must run in ${expected}`);
+  }
 }
 console.log('harness-assets: in-stack image + SPA build synthesis passed (no local Docker).');

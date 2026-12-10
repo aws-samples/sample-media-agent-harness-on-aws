@@ -9,7 +9,9 @@
 # fromAsset` call in `infra/lib/agent-infra-stack.ts`, which passes
 # `directory: path.join(__dirname, "../../ui")`).
 
-ARG BASE_IMAGE=public.ecr.aws/docker/library/node:22-slim
+# Pinned by tag and digest; must equal node22 in infra/lib/distribution/base-image-pins.json
+# (infra/test/harness-assets.test.ts checks).
+ARG BASE_IMAGE=public.ecr.aws/docker/library/node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 FROM ${BASE_IMAGE} AS build
 WORKDIR /app
 COPY package.json package-lock.json ./

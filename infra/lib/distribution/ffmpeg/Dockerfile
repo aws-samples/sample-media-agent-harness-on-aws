@@ -18,7 +18,8 @@ ARG FFMPEG_SHA256=cc94e8901d9b57831a4357e0abbfe5414a987065b12e763ac036bee60993f2
 ARG OPENH264_VERSION=2.6.0
 ARG OPENH264_SHA256=b1ca643eadbbf16f74c86a66ab487f38691d8dbdda435683b149b2ce2c8077ec
 
-FROM public.ecr.aws/amazonlinux/amazonlinux:2023 AS build
+# Pinned by tag and digest; must equal amazonlinux2023 in infra/lib/distribution/base-image-pins.json.
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261209.0@sha256:2a72550bb0fa21f562db34ad3ed2813f388a20a82cb38fafa9f040078f1cda76 AS build
 ARG FFMPEG_VERSION
 ARG FFMPEG_SHA256
 ARG OPENH264_VERSION

@@ -205,19 +205,11 @@ def _result_body_error(response) -> str:
         return f"HTTP {code}"
     return ""
 
-def _normalize_status(response) -> Optional[str]:
-    """Map a queue server's status onto the canonical vocabulary, or None.
-
-    Tries the known status keys at the top level and one level down, since some
-    servers nest the field. Unknown values map to None so the caller still treats the
-    response as malformed rather than inventing a state -- guessing SUCCEEDED on an
-    unrecognised value would mark an unfinished job complete.
-    """
-    if not isinstance(response, dict):
-        return None
+def _own_status(obj: dict) -> "tuple[Optional[str], Optional[str]]":
+    """(canonical, raw) of the first known status at ``obj``'s level or one down under a status key."""
     candidates = []
     for key in _STATUS_KEYS:
-        value = response.get(key)
+        value = obj.get(key)
         if isinstance(value, str) and value:
             candidates.append(value)
         elif isinstance(value, dict):
@@ -228,12 +220,74 @@ def _normalize_status(response) -> Optional[str]:
     for raw in candidates:
         upper = raw.strip().upper()
         if upper in _ACTIVE_STATUSES or upper in _TERMINAL_STATUSES:
-            return upper
+            return upper, raw
         mapped = _STATUS_ALIASES.get(upper)
         if mapped:
-            return mapped
-    return None
+            return mapped, raw
+    return None, None
 
+
+def _normalize_status(response) -> Optional[str]:
+    """Map a queue server's status onto the canonical vocabulary, or None.
+
+    Tries the known status keys at the top level and one level down, since some
+    servers nest the field. Unknown values map to None so the caller still treats the
+    response as malformed rather than inventing a state -- guessing SUCCEEDED on an
+    unrecognised value would mark an unfinished job complete.
+    """
+    if not isinstance(response, dict):
+        return None
+    return _own_status(response)[0]
+
+
+def _names_job_state(answer) -> bool:
+    """Whether an answer's status is a JOB's state word (:func:`_normalize_status` reads one) rather than only the
+    transport's ``"ok"`` for the call: ``{"status": "COMPLETED"}`` does, ``{"status": "ok"}`` alone does not (an
+    account or health answer says that), and ``{"status": "ok", "job": {"status": "FAILED"}}`` does, by its job."""
+    if not isinstance(answer, dict):
+        return False
+    status, raw = _own_status(answer)
+    if status is None:
+        return False
+    if raw is not None and raw.strip().upper() != "OK":
+        return True
+    return any(_own_status(v)[0] for v in answer.values() if isinstance(v, dict))
+
+
+#: The keys that name a job in an answer: a queue's request (fal: request_id, endpoint_id, status_url, response_url), a
+#: job id, a Step Functions execution. Every real check_job answer carries some; an answer with none of them (fal's
+#: account answer, keys [account, checked_at, message, status]) says nothing about any job.
+JOB_IDENTITY_KEYS = frozenset({
+    "request_id", "requestId", "endpoint_id", "endpointId", "status_url", "statusUrl", "response_url", "responseUrl",
+    "job_id", "jobId", "execution_arn", "executionArn",
+})
+
+
+def _has_job_identity(payload, job_id: Optional[str] = None) -> bool:
+    """Whether an answer names a job: a non-empty :data:`JOB_IDENTITY_KEYS` value, or (given ``job_id``, the job asked
+    about) any value equal to that id, at its top level or one down (as its status is read)."""
+    if not isinstance(payload, dict):
+        return False
+    levels = [payload] + [v for v in payload.values() if isinstance(v, dict)]
+    if any(isinstance(level.get(k), str) and level[k].strip() for level in levels for k in JOB_IDENTITY_KEYS):
+        return True
+    return bool(job_id) and any(v == job_id for level in levels for v in level.values())
+
+
+def _is_unparsed_envelope(answer: dict) -> bool:
+    """The raw MCP result ``invoke_status_tool`` hands back when the tool sent no JSON object (plain-text "Job not
+    found", a drifted body): a ``content`` list none of whose text blocks parses to an object."""
+    content = answer.get("content")
+    if not isinstance(content, list):
+        return False
+    for block in content:
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+            try:
+                if isinstance(json.loads(block["text"]), dict):
+                    return False
+            except (json.JSONDecodeError, TypeError):
+                continue
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +629,52 @@ def _is_transient(exc: BaseException) -> bool:
     return type(exc).__name__ in _TRANSIENT_EXCEPTION_NAMES
 
 
+#: How much of an unrecognised answer's own ``status`` and ``message`` its diagnostic carries.
+_DIAG_STATUS_CHARS = 40
+_DIAG_MESSAGE_CHARS = 200
+
+
+def _answer_detail(answer: Any) -> str:
+    """What a diagnostic says of an answer: its keys, and its own ``status`` and ``message`` values (truncated). Nothing
+    else of it: a status body can carry signed urls, and those live in its other fields. A non-scalar status is named by
+    its type, never dumped."""
+    if not isinstance(answer, dict):
+        return f"keys={type(answer).__name__}"
+    parts = [f"keys={sorted(answer.keys())}"]
+    if "status" in answer:
+        raw = answer["status"]
+        shown = (repr(raw[:_DIAG_STATUS_CHARS]) if isinstance(raw, str)
+                 else repr(raw) if raw is None or isinstance(raw, (int, float, bool)) else f"<{type(raw).__name__}>")
+        parts.append(f"status={shown}")
+    if isinstance(answer.get("message"), str) and answer["message"].strip():
+        parts.append(f"message={answer['message'][:_DIAG_MESSAGE_CHARS]!r}")
+    return "; ".join(parts)
+
+
+def _unrecognised_status_message(answer: Any) -> str:
+    """The diagnostic for an answer with no status the vocabulary reads (:func:`_answer_detail`)."""
+    return f"status response has no recognisable status field; {_answer_detail(answer)}"
+
+
+def _is_non_job_answer(job: dict[str, Any], answer: Any) -> bool:
+    """A status TOOL's parsed answer that is no evidence about the job: it names no job (:func:`_has_job_identity`:
+    no identity key, no echo of the job's own id), says no job state (:func:`_names_job_state`: no status, or only the
+    transport's "ok"), and is no error (fal's account answer, status 'authenticated'). It neither strikes nor settles
+    nor moves the job.
+
+    A job state word from the job's own status tool IS evidence, echo or not (``{"status": "COMPLETED"}``): many MCP
+    servers answer just that. An answer the gateway returned unparsed (:func:`_is_unparsed_envelope`) is a broken
+    contract and still strikes; so does an error (``isError``, ``error``, ``errorCode``), which is about the call that
+    named the job. Answers the worker builds itself (DescribeExecution) are never one."""
+    if job.get("gatewayId") == SFN_GATEWAY_ID or not isinstance(answer, dict):
+        return False
+    if answer.get("isError") or answer.get("error") or answer.get("errorCode"):
+        return False
+    if _is_unparsed_envelope(answer):
+        return False
+    return not _has_job_identity(answer, job_id=job.get("jobId")) and not _names_job_state(answer)
+
+
 def reconcile(
     job: dict[str, Any],
     response_or_error: dict[str, Any] | BaseException,
@@ -596,6 +696,9 @@ def reconcile(
     * Successful response with unknown status -> log and treat as a
       non-transient error so the threshold trips eventually rather than
       letting a misbehaving tool spin forever.
+    * A status tool's answer that names no job and says no job state
+      (:func:`_is_non_job_answer`) -> recorded on the row, never counted,
+      never settled: the row stays as it is and the age sweep still bounds it.
     """
     job_id = job["jobId"]
 
@@ -620,7 +723,17 @@ def reconcile(
             registry.set_terminal(job_id, status="FAILED", error=message)
         return
 
-    # Successful status response.
+    # Successful status response. First: is it evidence about the job at all? An answer that names no job and says no
+    # job state (fal's account answer, keys [account, checked_at, message, status], 109 of 136 jobs in production) is
+    # not: read as an error it struck 32 finished jobs out FAILED, and read as a bare "ok" it would settle one nobody
+    # saw finish. Recorded, never counted or settled; the row stays as it is and the age sweep still bounds it. A job
+    # state word with no id echo is the job's own status tool speaking, and is read below.
+    if _is_non_job_answer(job, response_or_error):
+        message = f"not a job's answer (it names no job); {_answer_detail(response_or_error)}"
+        registry.note_error(job_id, message)
+        logger.warning("job %s: its status tool answered about no job; not counted: %s", job_id, message)
+        return
+
     new_status = _normalize_status(response_or_error)
     new_error = (response_or_error or {}).get("error")
     if not new_status:
@@ -644,18 +757,15 @@ def reconcile(
                     break
             message = f"status tool returned an error: {_detail or response_or_error!r}"
         else:
-            _shape = (
-                sorted(response_or_error.keys())
-                if isinstance(response_or_error, dict)
-                else type(response_or_error).__name__
-            )
-            message = f"status response has no recognisable status field; keys={_shape}"
+            # Its keys plus its own status and message words (truncated, never its other fields).
+            message = _unrecognised_status_message(response_or_error)
         new_count = registry.bump_error(job_id, message)
         logger.warning(
-            "malformed status response for job %s (count=%d/%d)",
+            "malformed status response for job %s (count=%d/%d): %s",
             job_id,
             new_count,
             NON_TRANSIENT_THRESHOLD,
+            message,
         )
         if new_count >= NON_TRANSIENT_THRESHOLD:
             registry.set_terminal(job_id, status="FAILED", error=message)

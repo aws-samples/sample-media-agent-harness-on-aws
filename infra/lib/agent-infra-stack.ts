@@ -51,6 +51,30 @@ import { addPreloadResource } from "./preload";
 import { PERSONAL_SAMPLES, PERSONAL_SAMPLES_DIR } from "./personal-samples";
 
 /**
+ * The requirement lines of a zip's LOCK (comments and blanks dropped), the only requirements the
+ * zip-packager accepts: every distribution pinned with `==`, generated from the intent file beside it
+ * by `agent/scripts/lock_requirements.py`, so a deploy ships the same wheels whatever upstream has
+ * released since. Resolving direct requirements at deploy time is what broke the 1.3.0 fresh deploy
+ * (2026-12-10): a new OpenTelemetry release split the API and SDK inside the zip and every runtime
+ * exited on import.
+ */
+function lockLines(lockFile: string): string[] {
+  return require("fs").readFileSync(lockFile, "utf-8")
+    .split("\n")
+    .map((l: string) => l.trim())
+    .filter((l: string) => l && !l.startsWith("#"));
+}
+
+/**
+ * Hash of the zip-packager's own source, folded into every zip's content hash so a change to HOW a
+ * zip is built rebuilds it. Without it, a packager fix leaves an existing stack's broken zip in place
+ * (the object key, and so the custom resource, would not change).
+ */
+const ZIP_PACKAGER_SOURCE_HASH: string = require("crypto").createHash("sha256")
+  .update(require("fs").readFileSync(path.join(__dirname, "zip-packager", "index.py")))
+  .digest("hex").slice(0, 16);
+
+/**
  * Render per-category cutover flags as `CAPABILITY_SOURCE_*` env vars.
  *
  * Keys must match `_FLAG_SUFFIX` in `agent/src/capability/config.py`; an
@@ -793,13 +817,12 @@ export class AgentInfraStack extends cdk.Stack {
       }
     }
 
-    const mcpRequirements = require("fs").readFileSync(path.join(mcpSrcDir, "requirements.txt"), "utf-8")
-      .split("\n")
-      .map((l: string) => l.trim())
-      .filter((l: string) => l && !l.startsWith("#"));
+    const mcpRequirements = lockLines(path.join(mcpSrcDir, "requirements.lock"));
 
     const mcpContentHash = require("crypto").createHash("sha256")
-      .update(JSON.stringify({ mcpRequirements, mcpCode, buildVersion: "v2-mcp-zip-rebuild" }))
+      .update(JSON.stringify({
+        mcpRequirements, mcpCode, packager: ZIP_PACKAGER_SOURCE_HASH, buildVersion: "v3-mcp-locked-requirements",
+      }))
       .digest("hex").slice(0, 16);
 
     const mcpZipObjectKey = `mcp_deployment_package_${mcpContentHash}.zip`;
@@ -1626,15 +1649,14 @@ export class AgentInfraStack extends cdk.Stack {
       readDirRecursive(skillsDir, "skills");
     }
 
-    // Read requirements
-    const requirements = fs.readFileSync(path.join(agentSrcDir, "requirements.txt"), "utf-8")
-      .split("\n")
-      .map((l: string) => l.trim())
-      .filter((l: string) => l && !l.startsWith("#"));
+    // The pinned lock, not requirements.txt (see lockLines).
+    const requirements = lockLines(path.join(agentSrcDir, "requirements.lock"));
 
     const crypto = require("crypto");
     const contentHash = crypto.createHash("sha256")
-      .update(JSON.stringify({ requirements, agentCode, buildVersion: "v64-default-add-http-request" }))
+      .update(JSON.stringify({
+        requirements, agentCode, packager: ZIP_PACKAGER_SOURCE_HASH, buildVersion: "v65-locked-requirements",
+      }))
       .digest("hex").slice(0, 16);
 
     // Upload agent code to S3 as a JSON file (avoids Lambda 1MB event payload limit)
@@ -2829,18 +2851,13 @@ export class AgentInfraStack extends cdk.Stack {
         ingestionCode[f] = fs.readFileSync(path.join(tokenIssuerDir, f)).toString("base64");
       }
 
-      // Third-party runtime deps: Pillow (IngestTick's image Search_Rendition, design §12) and pypdf
-      // (its PDF text extraction, Requirement 16 / design §21). Both are pure-Python universal wheels
-      // (pypdf has no native build), so the arm64/py3.13 packager cannot fail on them. The token-issuer
-      // modules are stdlib-only (kms:Sign/Verify + jwslite).
-      // These Lambdas decode USER uploads, so they take the advisory-free releases (pip-audit 2026-10):
-      // pillow 13.0.0 (the runtime zip pins the same release in agent/src/requirements.txt since
-      // strands-agents-tools, which held it below 13, was dropped) and pypdf 6.21.4 (also the dev-extra
-      // pin in agent/pyproject.toml).
-      const ingestionRequirements: string[] = ["pillow==13.0.0", "pypdf==6.21.4"];
+      // Third-party runtime deps (Pillow, pypdf; why each, in agent/ingestion-requirements.txt). The
+      // token-issuer modules are stdlib-only (kms:Sign/Verify + jwslite), and boto3 is the Lambda
+      // runtime's. No OpenTelemetry distro: these are plain Lambda handlers, not `opentelemetry-instrument`.
+      const ingestionRequirements = lockLines(path.join(agentSrcDir, "..", "ingestion-requirements.lock"));
       const ingestionHash = crypto
         .createHash("sha256")
-        .update(JSON.stringify({ ingestionRequirements, ingestionCode, v: "ingestion-p0-v2" }))
+        .update(JSON.stringify({ ingestionRequirements, ingestionCode, packager: ZIP_PACKAGER_SOURCE_HASH, v: "ingestion-p0-v3" }))
         .digest("hex")
         .slice(0, 16);
       const ingestionCodeKey = `ingestion_code_${ingestionHash}.json`;
@@ -2866,10 +2883,10 @@ export class AgentInfraStack extends cdk.Stack {
 
       // The HeroFrame Lambda's package: the same sources plus PyAV (FFmpeg as an abi3 manylinux_2_28 aarch64
       // wheel, ~95 MB unzipped). Its own zip so the other ingestion Lambdas do not carry a video decoder.
-      const heroFrameRequirements: string[] = ["pillow==13.0.0", "av==19.0.1"];
+      const heroFrameRequirements = lockLines(path.join(agentSrcDir, "..", "hero-frame-requirements.lock"));
       const heroFrameHash = crypto
         .createHash("sha256")
-        .update(JSON.stringify({ heroFrameRequirements, ingestionCode, v: "hero-frame-v1" }))
+        .update(JSON.stringify({ heroFrameRequirements, ingestionCode, packager: ZIP_PACKAGER_SOURCE_HASH, v: "hero-frame-v2" }))
         .digest("hex")
         .slice(0, 16);
       const heroFrameZipKey = `hero_frame_package_${heroFrameHash}.zip`;

@@ -7,6 +7,28 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [1.3.1] — a fresh deploy succeeds, and every dependency is pinned
+
+### Fixed
+- **A fresh 1.3.0 deploy failed at PlanningAgentRuntime.** The runtime zips were built from two separate package
+  resolutions in one directory, which picked different OpenTelemetry releases (1.46.1 and 1.45.2), so the zip held a
+  mixed set and the runtime failed at start with `ImportError: _MetricsHistogramAdvisory`. Every zip is now built
+  from a committed lock resolved once: one version of each package, and the build refuses a version range, a
+  package the lock does not pin, or a package in two versions.
+- **fal jobs that finished were marked failed.** fal's answers now carry the job status in the text and only
+  media-viewer fields in `structuredContent`. The polling worker and the plan chainer read both, and an answer that
+  names no job (fal's account check) never counts against a job.
+- **Plan steps that started several jobs.** A step waits for every job it started, keeps its own answer when the first
+  job's result arrives, and always has `read_result_files` to read its inputs.
+- **A chat can upload a text file as plain text** (`artifact` upload `text`, up to 32,768 characters) instead of
+  hand-encoded base64.
+
+### Security
+- **Every dependency is pinned.** The four runtime/Lambda zips and the Capability API and graph images install a
+  generated lock (`agent/scripts/lock_requirements.py`, resolved in Linux), and every base image (Node 22,
+  Python 3.13 and 3.12, Amazon Linux 2023) is pinned by tag and digest in `infra/lib/distribution/base-image-pins.json`.
+  A security update is a pin bump plus a re-lock; CI fails on a lock that is incomplete or no longer satisfies its requirements file.
+
 ## [1.3.0] — one tab per file, frame-exact edits, recasts that finish, a tour that holds up
 
 ### Added

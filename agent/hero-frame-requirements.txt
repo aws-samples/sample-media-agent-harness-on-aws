@@ -1,0 +1,6 @@
+# Direct requirements of the HeroFrame Lambda's zip: the ingestion sources plus PyAV (FFmpeg as an abi3
+# manylinux_2_28 aarch64 wheel, ~95 MB unzipped), in its own zip so the other ingestion Lambdas do not
+# carry a video decoder. The CDK zip-packager installs hero-frame-requirements.lock, generated from this
+# file by agent/scripts/lock_requirements.py.
+pillow==13.0.0
+av==19.0.1

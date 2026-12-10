@@ -194,6 +194,22 @@ class JobRegistry:
         # the caller compares it as an int.
         return int(attrs.get("consecutiveErrors", 0))
 
+    def note_error(self, job_id: str, error: str) -> None:
+        """Record ``lastError`` WITHOUT counting it (``consecutiveErrors`` unchanged): a read that is no evidence about
+        the job (an answer that names no job), kept so the row says what its status tool last answered. Only an active
+        row is written; a settled one keeps the error it settled with."""
+        try:
+            self._table.update_item(
+                Key={"jobId": job_id},
+                UpdateExpression="SET lastError = :err, updatedAt = :now",
+                ConditionExpression="#st IN (:pending, :running)",
+                ExpressionAttributeNames={"#st": "status"},
+                ExpressionAttributeValues={":err": error, ":now": _now_iso(),
+                                           ":pending": "PENDING", ":running": "RUNNING"},
+            )
+        except self._resource.meta.client.exceptions.ConditionalCheckFailedException:
+            pass
+
     def set_terminal(
         self,
         job_id: str,

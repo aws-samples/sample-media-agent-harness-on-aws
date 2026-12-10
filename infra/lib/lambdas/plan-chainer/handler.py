@@ -2244,11 +2244,16 @@ def _dependency_injection_text(node_def, dep_outputs, node_states, session_id, p
         else:
             preview = ""
         preview = preview[:_MAX_INJECTED_CHARS]
+        # A job step's own answer, kept when its first job's result replaced its output (_keep_step_report).
+        step_key = str(dep_state.get("step_output_key") or "")
+        own_line = (f"THE STEP'S OWN ANSWER (it names EVERY job the step started; the full output above is the "
+                    f"result of its first job only): s3://{SKILLS_S3_BUCKET}/{step_key}\n") if step_key else ""
         if recorded_key:
             parts.append(
                 f'\n\n--- Output from step "{dep_id}" ---\n'
                 f'FULL OUTPUT (authoritative — read this for the COMPLETE content): '
                 f's3://{SKILLS_S3_BUCKET}/{recorded_key}\n'
+                f'{own_line}'
                 f'Read it with read_result_files (or boto3). The preview below may be a '
                 f'summary, a placeholder, or truncated — never treat it as the full content, and never '
                 f'guess or reconstruct content from it.\nPREVIEW:\n{preview}'
@@ -2998,6 +3003,33 @@ def _merge_declared_status_outputs(raw_result, job_id: str, job_item: dict, acto
     return merged
 
 
+def _keep_step_report(session_id, plan_id, node_id) -> str:
+    """Keep a job step's OWN answer before its job's result replaces ``plans/<sid>/<plan>/<node>/output``, and return
+    where it now is (``.../step_output``), or ``""`` when it could not be kept. Never raises.
+
+    The step's row names one job (the first ARN in its answer), and the results fetch overwrites the step's output with
+    that job's result. A step that started several jobs (stems, shots, diarize) therefore handed its consumer the stems
+    result alone, and every other job id it reported was gone: 8 enrich steps failed with "the start step's output
+    contains only the stems job" (customer install 2026-11-24, plan m2c10spots). Copied once: a later call (a retried
+    fetch) finds the copy and leaves it, so it is never replaced by the job's result."""
+    if not SKILLS_S3_BUCKET:
+        return ""
+    base = f"plans/{session_id}/{plan_id}/{node_id}/"
+    dst = f"{base}step_output"
+    try:
+        _s3.head_object(Bucket=SKILLS_S3_BUCKET, Key=dst)
+        return dst
+    except Exception:  # noqa: BLE001 - absent (or unreadable): copy it now
+        pass
+    try:
+        _s3.copy_object(Bucket=SKILLS_S3_BUCKET, Key=dst,
+                        CopySource={"Bucket": SKILLS_S3_BUCKET, "Key": f"{base}output"})
+        return dst
+    except Exception as exc:  # noqa: BLE001 - the job's result still completes the step
+        logger.info("Plan %s: node %s step report not kept: %s", plan_id, node_id, exc)
+        return ""
+
+
 def _dispatch_sfn_output_as_result(session_id, plan_id, node_id, job_id, now, job_item=None,
                                    actor_id="", delegation_grant=""):
     """Use an SFN execution's own terminal output as the node's result.
@@ -3096,6 +3128,7 @@ def _dispatch_sfn_output_as_result(session_id, plan_id, node_id, job_id, now, jo
         return
 
     s3_key = f"plans/{session_id}/{plan_id}/{node_id}/output"
+    step_key = _keep_step_report(session_id, plan_id, node_id)
     try:
         _s3.put_object(
             Bucket=SKILLS_S3_BUCKET, Key=s3_key,
@@ -3109,7 +3142,8 @@ def _dispatch_sfn_output_as_result(session_id, plan_id, node_id, job_id, now, jo
     try:
         _plan_table.update_item(
             Key=_node_key(session_id, plan_id, node_id),
-            UpdateExpression="SET #st = :s, updated_at = :now, result_s3_key = :key, #ttl = :ttl",
+            UpdateExpression="SET #st = :s, updated_at = :now, result_s3_key = :key, #ttl = :ttl"
+                             + (", step_output_key = :sk" if step_key else ""),
             ConditionExpression="#st = :ready",
             ExpressionAttributeNames={"#st": "status", "#ttl": "ttl"},
             ExpressionAttributeValues={
@@ -3118,6 +3152,7 @@ def _dispatch_sfn_output_as_result(session_id, plan_id, node_id, job_id, now, jo
                 ":key": s3_key,
                 ":ready": "results_ready",
                 ":ttl": _ttl_epoch(),
+                **({":sk": step_key} if step_key else {}),
             },
         )
         node_advanced = True
@@ -3339,6 +3374,7 @@ def _dispatch_results_fetch(session_id, plan_id, actor_id, node_id, node_state,
     # Also write a lightweight text summary to the node's S3 output key so
     # existing consumers of result_s3_key (e.g. UI previews) keep working.
     s3_key = f"plans/{session_id}/{plan_id}/{node_id}/output"
+    step_key = _keep_step_report(session_id, plan_id, node_id)
     try:
         _s3.put_object(
             Bucket=SKILLS_S3_BUCKET, Key=s3_key,
@@ -3352,7 +3388,8 @@ def _dispatch_results_fetch(session_id, plan_id, actor_id, node_id, node_state,
     try:
         _plan_table.update_item(
             Key=_node_key(session_id, plan_id, node_id),
-            UpdateExpression="SET #st = :s, updated_at = :now, result_s3_key = :key, #ttl = :ttl",
+            UpdateExpression="SET #st = :s, updated_at = :now, result_s3_key = :key, #ttl = :ttl"
+                             + (", step_output_key = :sk" if step_key else ""),
             ConditionExpression="#st = :ready",
             ExpressionAttributeNames={"#st": "status", "#ttl": "ttl"},
             ExpressionAttributeValues={
@@ -3361,6 +3398,7 @@ def _dispatch_results_fetch(session_id, plan_id, actor_id, node_id, node_state,
                 ":key": s3_key,
                 ":ready": "results_ready",
                 ":ttl": _ttl_epoch(),
+                **({":sk": step_key} if step_key else {}),
             },
         )
     except _plan_table.meta.client.exceptions.ConditionalCheckFailedException:

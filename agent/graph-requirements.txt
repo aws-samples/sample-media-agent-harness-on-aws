@@ -1,4 +1,6 @@
 # Knowledge-graph Lambda image (agent/graph.Dockerfile) — x86_64, glibc >= 2.39 ONLY.
+# Direct requirements. The image installs graph-requirements.lock (every distribution pinned, --no-deps,
+# then pip check), generated from this file by agent/scripts/lock_requirements.py in the image's base.
 #
 # PINNED TOGETHER, deliberately: lance-graph 0.5.4 embeds the lance 1.0.1 crate, which cannot decode
 # Lance file format 2.2 (pylance 13's default). The writer therefore writes format 2.1

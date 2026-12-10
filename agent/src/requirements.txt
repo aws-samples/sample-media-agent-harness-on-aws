@@ -1,8 +1,16 @@
-# Runtime dependencies for the AgentCore agent PACKAGE. THIS is the file the CDK
-# zip-packager pip-downloads into the deployment package that every runtime installs
-# (agentSrcDir/requirements.txt — see infra/lib/agent-infra-stack.ts). It is NOT
-# agent/requirements.txt (that one is only used by the CI pytest jobs). Keep the pins here
-# in lockstep with pyproject.toml / uv.lock so the DEPLOYED runtime matches what we test.
+# Runtime dependencies for the AgentCore agent PACKAGE: the DIRECT requirements, by intent.
+# The CDK zip-packager does not resolve this file. It pip-downloads requirements.lock beside it
+# (every distribution pinned with ==, generated from this file), so a deploy ships the same
+# wheels whatever has been released upstream since. After editing this file run
+#   python3 agent/scripts/lock_requirements.py
+# and commit both files; tests/test_requirements_locks.py fails until the lock agrees.
+# It is NOT agent/requirements.txt (that one is only used by the CI pytest jobs). Keep the pins
+# here in lockstep with pyproject.toml / uv.lock so the DEPLOYED runtime matches what we test.
+#
+# INCIDENT 2026-12-10 (1.3.0 fresh deploy): the packager resolved this file and, in a second pip
+# run, an unpinned aws-opentelemetry-distro. The first took OpenTelemetry 1.46.1, the second
+# 1.45.2, both were unzipped into one package, and `from strands import Agent` raised ImportError
+# on the API/SDK split, so every runtime exited at start.
 #
 # INCIDENT 2026-09-08: mcp was absent here and strands-agents was a loose floor
 # (>=1.13.0), so the prod deploy build resolved a transitive mcp < 1.8.0 — which no longer
@@ -30,3 +38,6 @@ PyJWT>=2.15.0
 # markdownify: http_request's convert_to_markdown (tools/http_request.py).
 pillow==13.0.0
 markdownify==1.2.2
+# Provides `opentelemetry-instrument`, every runtime's entrypoint. It pins its OpenTelemetry
+# releases exactly, so it decides them for the whole package. Bump it on purpose, then relock.
+aws-opentelemetry-distro==0.24.0

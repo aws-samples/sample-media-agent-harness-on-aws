@@ -1,0 +1,7 @@
+{
+  "_doc": "Every base image the harness builds on or resolves packages in, pinned by full version tag AND index digest (all platforms). Read by infra/lib/distribution/base-images.ts and agent/scripts/lock_requirements.py. The Dockerfiles and .gitlab-ci.yml carry the same strings; infra/test/harness-assets.test.ts fails if they drift. To take a security fix: pick the new tag, read its digest with `docker buildx imagetools inspect <image>:<tag>` (the top-level Digest), update it here and everywhere the test names, then rerun agent/scripts/lock_requirements.py.",
+  "node22": "public.ecr.aws/docker/library/node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+  "python313": "public.ecr.aws/docker/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
+  "python312": "public.ecr.aws/docker/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+  "amazonlinux2023": "public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261209.0@sha256:2a72550bb0fa21f562db34ad3ed2813f388a20a82cb38fafa9f040078f1cda76"
+}

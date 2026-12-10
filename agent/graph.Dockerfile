@@ -8,12 +8,14 @@
 # Must be linux/amd64 (kaniko on the amd64 runners, or `docker build --platform linux/amd64`).
 # BASE_IMAGE: the in-stack CodeBuild build (infra/lib/distribution/harness-assets.ts) passes the
 # ECR Public mirror of this same image to avoid Docker Hub's anonymous pull limits.
-ARG BASE_IMAGE=public.ecr.aws/docker/library/python:3.12-slim-trixie
+# Pinned by tag and digest; must equal python312 in infra/lib/distribution/base-image-pins.json.
+ARG BASE_IMAGE=public.ecr.aws/docker/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 FROM ${BASE_IMAGE} AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /var/task
-COPY graph-requirements.txt /tmp/graph-requirements.txt
-RUN pip install --only-binary=:all: -r /tmp/graph-requirements.txt
+# The lock (intent: graph-requirements.txt): exactly its wheels, and pip check fails a lock that misses one.
+COPY graph-requirements.lock /tmp/graph-requirements.lock
+RUN pip install --only-binary=:all: --no-deps -r /tmp/graph-requirements.lock && pip check
 
 # Optional: `docker build --target test` runs the graph tests (incl. the lance-graph compat/parity ones)
 # against the exact wheels the Lambda ships.

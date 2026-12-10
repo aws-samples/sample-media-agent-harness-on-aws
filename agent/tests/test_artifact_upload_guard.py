@@ -11,10 +11,13 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import main  # noqa: E402
 import task_agent  # noqa: E402
+import artifact_text  # noqa: E402
 
 
 def _fn(mod):
@@ -288,3 +291,96 @@ def test_task_agent_download_existing_key_returns_url(monkeypatch):
     out = json.loads(_fn(task_agent)(operation="download", key="report.pdf"))
     assert "error" not in out
     assert out["url"] == "https://d.cloudfront.net/artifacts/sess123/output/report.pdf"
+
+
+# ---------------------------------------------------------------------------
+# upload with `text`: a TEXT file goes as plain UTF-8, never hand-encoded base64. Customer install
+# 2026-11-24: with base64 the only inline form, a chat could not write a 14 KB hand-off note ("the only
+# upload tool takes hand-encoded base64 for files under about 12 KB"), and one that tried stopped at the
+# output-token limit.
+# ---------------------------------------------------------------------------
+
+
+_NOTE = "# Hand-off\n\nStanding instructions: never invent a fact — “quoted”.\n" * 300  # ~17 KB, non-ASCII
+
+
+class _PutS3:
+    def __init__(self):
+        self.puts = []
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        self.puts.append((Bucket, Key, Body, ContentType))
+
+
+def _wire_main(monkeypatch):
+    s3 = _PutS3()
+    monkeypatch.setattr(main, "s3_client", s3)
+    monkeypatch.setattr(main, "S3_BUCKET", "bkt")
+    monkeypatch.setattr(main, "ARTIFACTS_DOMAIN", "cdn.example", raising=False)
+    monkeypatch.setattr(main, "_artifact_output_prefix", lambda: _SESSION_PREFIX)
+    return s3
+
+
+def _wire_task(monkeypatch):
+    s3 = _PutS3()
+    monkeypatch.setattr(task_agent, "_s3", s3)
+    monkeypatch.setattr(task_agent, "S3_BUCKET", "bkt")
+    monkeypatch.setattr(task_agent, "ARTIFACTS_DOMAIN", "cdn.example", raising=False)
+    monkeypatch.setattr(task_agent, "_artifact_output_prefix", lambda: _SESSION_PREFIX)
+    return s3
+
+
+_WIRES = {"main": (main, _wire_main), "task_agent": (task_agent, _wire_task)}
+
+
+
+@pytest.mark.parametrize("runtime", sorted(_WIRES))
+def test_upload_writes_plain_text_as_it_is(monkeypatch, runtime):
+    mod, wire = _WIRES[runtime]
+    s3 = wire(monkeypatch)
+    assert len(_NOTE) > 12_000
+    out = json.loads(_fn(mod)(operation="upload", key="log/handoff.md", text=_NOTE))
+    key = f"{_SESSION_PREFIX}log/handoff.md"
+    assert out == {"status": "uploaded", "key": key, "url": f"https://cdn.example/{key}"}
+    assert s3.puts == [("bkt", key, _NOTE.encode("utf-8"), "text/plain; charset=utf-8")]
+    # The runtime's MIME rule still wins when it knows the extension, and an explicit type wins over both.
+    s3.puts.clear()
+    _fn(mod)(operation="upload", key="a.json", text="{}")
+    _fn(mod)(operation="upload", key="b.md", text="# hi", content_type="text/markdown")
+    assert [(k, ct) for _, k, _, ct in s3.puts] == [(f"{_SESSION_PREFIX}a.json", "application/json"),
+                                                   (f"{_SESSION_PREFIX}b.md", "text/markdown")]
+
+
+@pytest.mark.parametrize("runtime", sorted(_WIRES))
+def test_text_upload_is_bounded_and_never_combined_with_base64(monkeypatch, runtime):
+    mod, wire = _WIRES[runtime]
+    s3 = wire(monkeypatch)
+    big = json.loads(_fn(mod)(operation="upload", key="big.md",
+                              text="x" * (artifact_text.MAX_INLINE_UPLOAD_TEXT_CHARS + 1)))
+    assert big["error"].startswith("INLINE_UPLOAD_TOO_LARGE")
+    assert f"s3://bkt/{_SESSION_PREFIX}big.md" in big["error"]
+    # A text at the cap is written.
+    ok = json.loads(_fn(mod)(operation="upload", key="cap.md", text="x" * artifact_text.MAX_INLINE_UPLOAD_TEXT_CHARS))
+    assert ok["status"] == "uploaded"
+    s3.puts.clear()
+    both = json.loads(_fn(mod)(operation="upload", key="a.txt", text="hi",
+                               data_b64=base64.b64encode(b"hi").decode()))
+    assert "not both" in both["error"]
+    assert s3.puts == []
+
+
+@pytest.mark.parametrize("runtime", sorted(_WIRES))
+def test_the_base64_too_large_remedy_steers_text_to_text(monkeypatch, runtime):
+    mod, wire = _WIRES[runtime]
+    wire(monkeypatch)
+    err = json.loads(_fn(mod)(operation="upload", key="notes.md", data_b64=_big(mod)))["error"]
+    assert err.startswith("INLINE_UPLOAD_TOO_LARGE") and "`text`" in err and "code_interpreter" in err
+
+
+def test_both_tools_offer_text_upload():
+    # The docstring IS the schema the model reads: the field must be there, and say it is not base64.
+    for mod in (main, task_agent):
+        props = mod.artifact.tool_spec["inputSchema"]["json"]["properties"]
+        assert "text" in props and "base64" in props["text"]["description"]
+        assert "32768" in props["text"]["description"]
+    assert str(artifact_text.MAX_INLINE_UPLOAD_TEXT_CHARS) == "32768"

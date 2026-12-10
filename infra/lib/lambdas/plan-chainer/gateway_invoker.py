@@ -43,6 +43,10 @@ from urllib.parse import urlencode
 import boto3
 from boto3.dynamodb.conditions import Key
 
+# The one reading of an MCP tool result's object, shared with the polling worker through the result-resolution
+# layer (mounted at /opt/python), as result_resolution is.
+from mcp_answer import answer_payload
+
 logger = logging.getLogger(__name__)
 
 # Same partition value as the runtime's gateway registry — matches the
@@ -476,26 +480,13 @@ def invoke_mcp_tool(
             f"MCP tools/call response missing result dict: {call_body!r}"
         )
 
-    # MCP ``tools/call`` results carry ``content`` as a list of typed
-    # blocks. Status tools by convention return a single ``text`` block
-    # whose body is JSON; parse it so ``reconcile`` can read the
-    # ``status`` field directly. If the tool returns the result as a
-    # ``structuredContent`` field instead (newer MCP), prefer that.
-    if isinstance(result.get("structuredContent"), dict):
-        return result["structuredContent"]
-
-    content = result.get("content")
-    if isinstance(content, list):
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "text" and isinstance(block.get("text"), str):
-                try:
-                    parsed = json.loads(block["text"])
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if isinstance(parsed, dict):
-                    return parsed
+    # The answer's object over EVERY level it carries one (mcp_answer.answer_payload, the polling worker's reading
+    # too): the first text block's JSON with structuredContent merged over it. Taken whole, fal's structuredContent
+    # (its media viewer's {assets, endpoint_id, job_presentation, request_id}) replaced the result the text carries,
+    # so a plan step stored the viewer's keys instead of what it made.
+    payload = answer_payload(result)
+    if payload is not None:
+        return payload
 
     # No structured content and no JSON-shaped text block. Surface the
     # raw result so the caller can decide whether the missing

@@ -24,24 +24,18 @@
 # runnable without any of it (R1); `tests/test_capability_api_isolation.py`
 # asserts the import graph agrees.
 
-ARG BASE_IMAGE=public.ecr.aws/docker/library/python:3.13-slim
+# Pinned by tag and digest; must equal python313 in infra/lib/distribution/base-image-pins.json
+# (infra/test/harness-assets.test.ts checks).
+ARG BASE_IMAGE=public.ecr.aws/docker/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 FROM ${BASE_IMAGE}
 
 WORKDIR /app
 
-# fastapi/uvicorn/pyjwt mirror the `capability-api` extra in pyproject.toml;
-# boto3's floor matches the project's (>= 1.43.64) because the `agent-registry`
-# namespace does not exist below it. Pinned to majors so a rebuild of an old
-# tag stays reproducible enough to debug. This service is internet-facing, so
-# starlette / PyJWT / cryptography carry the security floors
-# from pip-audit (2026-10) explicitly instead of trusting whatever fastapi pulls.
-RUN pip install --no-cache-dir \
-      "fastapi>=0.141,<1" \
-      "starlette>=1.3.1,<2" \
-      "uvicorn[standard]>=0.30,<1" \
-      "boto3>=1.43.64,<2" \
-      "PyJWT[crypto]>=2.15,<3" \
-      "cryptography>=50.0.0"
+# The lock: every distribution pinned (the intent, and why each, is capability-requirements.txt;
+# agent/scripts/lock_requirements.py regenerates the lock in this base). --no-deps installs exactly the
+# lock, and pip check fails the build if the lock misses a dependency.
+COPY capability-requirements.lock /tmp/capability-requirements.lock
+RUN pip install --no-cache-dir --no-deps -r /tmp/capability-requirements.lock && pip check
 
 # Only the control-plane half of the agent source. `lab/**` is the canonical
 # domain layer the API reuses (R6); `capability/**` and `capability_api/**` are

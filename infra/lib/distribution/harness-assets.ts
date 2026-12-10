@@ -11,6 +11,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
+import { BASE_IMAGES } from './base-images';
 
 const root = path.resolve(__dirname, '../../..');
 const exclude = [
@@ -149,9 +150,9 @@ export class HarnessAssets extends Construct {
     };
 
     if (props.ui) {
-      const ui = build('Ui', 'ui', '--build-arg BASE_IMAGE=public.ecr.aws/docker/library/node:22-slim -f proxy.Dockerfile', [
+      const ui = build('Ui', 'ui', `--build-arg BASE_IMAGE=${BASE_IMAGES.node22} -f proxy.Dockerfile`, [
         // The SPA: the same Node 22 build CI runs, zipped for the BucketDeployments.
-        'docker run --rm -v "$PWD:/app" -w /app -e VITE_DEV_BYPASS_AUTH=false -e DEV_BYPASS_AUTH=false public.ecr.aws/docker/library/node:22-slim bash -euc "npm ci && npm run build:deploy"',
+        `docker run --rm -v "$PWD:/app" -w /app -e VITE_DEV_BYPASS_AUTH=false -e DEV_BYPASS_AUTH=false ${BASE_IMAGES.node22} bash -euc "npm ci && npm run build:deploy"`,
         '(cd dist && zip -qr ../spa.zip .)',
         'aws s3 cp spa.zip "s3://$OUTPUT_BUCKET/ui/$IMAGE_TAG.zip"',
       ]);
@@ -160,11 +161,11 @@ export class HarnessAssets extends Construct {
       this.uiSource = s3deploy.Source.bucket(output, ui.resource.getAttString('SpaKey'));
     }
     if (props.capability) {
-      const capability = build('Capability', 'agent', '--build-arg BASE_IMAGE=public.ecr.aws/docker/library/python:3.13-slim -f capability.Dockerfile');
+      const capability = build('Capability', 'agent', `--build-arg BASE_IMAGE=${BASE_IMAGES.python313} -f capability.Dockerfile`);
       this.capabilityImage = ecs.ContainerImage.fromEcrRepository(capability.repo, capability.tag);
     }
     if (props.graph) {
-      const graph = build('Graph', 'agent', '--build-arg BASE_IMAGE=public.ecr.aws/docker/library/python:3.12-slim-trixie -f graph.Dockerfile --target runtime');
+      const graph = build('Graph', 'agent', `--build-arg BASE_IMAGE=${BASE_IMAGES.python312} -f graph.Dockerfile --target runtime`);
       // Lambda pulls container images with its service principal; the graph functions import this repo
       // by name in a nested stack, where CDK cannot add the policy for them.
       graph.repo.addToResourcePolicy(new iam.PolicyStatement({

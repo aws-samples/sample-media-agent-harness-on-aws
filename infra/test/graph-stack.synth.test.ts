@@ -16,6 +16,7 @@ import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
 import { AgentInfraStack } from "../lib/agent-infra-stack";
 import { resolveEnvConfig, EnvName } from "../lib/env-config";
+import { BASE_IMAGES } from "../lib/distribution/base-images";
 
 const PROJECT = "mediaworks-harness";
 const TAG = "abc1234-77";
@@ -122,7 +123,7 @@ const proxyEnv = (parent: Template): Record<string, string> => {
   assert.ok(graphBuild, "a Graph CodeBuild project");
   const spec = graphBuild![1].Properties.Source.BuildSpec as string;
   assert.ok(spec.includes("-f graph.Dockerfile --target runtime"), "builds graph.Dockerfile's runtime stage");
-  assert.ok(spec.includes("BASE_IMAGE=public.ecr.aws/docker/library/python:3.12-slim-trixie"), "ECR Public base image");
+  assert.ok(spec.includes(`BASE_IMAGE=${BASE_IMAGES.python312}`), "ECR Public base image, pinned by digest");
   const repos = Object.entries<any>(parent.findResources("AWS::ECR::Repository"));
   const graphRepo = repos.find(([id]) => id.startsWith("HarnessBuildsGraphImages"));
   assert.ok(graphRepo, "a CDK-owned graph image repo");

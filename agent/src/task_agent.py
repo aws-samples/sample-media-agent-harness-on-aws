@@ -630,12 +630,15 @@ def _s3_context_guidance(session_id: str = "", project_id: Optional[str] = None)
 
 
 @tool
-def artifact(operation: str, key: str = "", data_b64: str = "", content_type: str = "", source_uri: str = "") -> str:
+def artifact(operation: str, key: str = "", data_b64: str = "", content_type: str = "", source_uri: str = "",
+             text: str = "") -> str:
     """Upload (tiny inline only), adopt, import, download, or list files in S3 artifact storage.
     Args:
         operation: 'upload' | 'adopt' | 'import' | 'download' | 'list'
         key: filename relative to the artifacts prefix (no prefix). For 'import', OPTIONAL dest filename.
-        data_b64: base64 content for 'upload' — TINY files only (< ~12 KB). For anything larger,
+        text: for 'upload' of a TEXT file (note, Markdown, JSON, CSV): its content as plain UTF-8, written as it
+            is — never base64-encode text by hand. Up to 32768 characters. Never together with data_b64.
+        data_b64: base64 content for 'upload' of a binary file — TINY files only (< ~12 KB). For anything larger,
             and ALWAYS for a code_interpreter-produced file (games, apps, HTML, PDFs, charts),
             do NOT relay bytes here (it blows the output-token limit) — from code_interpreter write
             the file DIRECTLY to the session OUTPUT prefix given in the S3 CONTEXT guidance, via
@@ -646,6 +649,7 @@ def artifact(operation: str, key: str = "", data_b64: str = "", content_type: st
             (e.g. a fal generation output) which is fetched and stored durably. Use this to persist
             a generated image/video into the session output prefix from a plan node.
     """
+    import artifact_text
     prefix = _artifact_output_prefix()
     legacy_prefix = _legacy_output_prefix()
     # Robustly strip ANY leading copy of our known prefixes so the prefix is never DOUBLED
@@ -668,11 +672,16 @@ def artifact(operation: str, key: str = "", data_b64: str = "", content_type: st
         source_uri = (key or "").strip()
         key = ""
         operation = "import"
+    if operation == "upload":
+        # Plain text (a note, JSON, Markdown) is written as it is: bounded, and never with data_b64.
+        refused = artifact_text.upload_text_error(text, data_b64, S3_BUCKET, f"{prefix}{key}")
+        if refused:
+            return refused
     if operation == "upload" and len(data_b64 or "") > _MAX_INLINE_UPLOAD_B64_CHARS:
         fk = f"{prefix}{key}"
         return json.dumps({"error": (
             "INLINE_UPLOAD_TOO_LARGE: do NOT base64-relay this file — it blows the output-token "
-            "limit and can corrupt on transcription. From code_interpreter write it to "
+            "limit and can corrupt on transcription. " + artifact_text.BASE64_TEXT_HINT + "From code_interpreter write it to "
             f"s3://{S3_BUCKET}/{fk} via boto3, then call artifact(operation='adopt', key='{key}'). "
             "This is the required path for any code_interpreter-produced file.")})
     if not _s3 or not S3_BUCKET:
@@ -681,8 +690,10 @@ def artifact(operation: str, key: str = "", data_b64: str = "", content_type: st
         fk = f"{prefix}{key}"
         if not content_type:
             ext = key.rsplit(".", 1)[-1].lower() if "." in key else ""
-            content_type = _MIME_BY_EXT.get(ext, "application/octet-stream")
-        _s3.put_object(Bucket=S3_BUCKET, Key=fk, Body=base64.b64decode(data_b64), ContentType=content_type)
+            content_type = _MIME_BY_EXT.get(ext) or (
+                artifact_text.DEFAULT_TEXT_CONTENT_TYPE if text else "application/octet-stream")
+        body = text.encode("utf-8") if text else base64.b64decode(data_b64)
+        _s3.put_object(Bucket=S3_BUCKET, Key=fk, Body=body, ContentType=content_type)
         if ARTIFACTS_DOMAIN:
             url = f"https://{ARTIFACTS_DOMAIN}/{fk}"
         else:
@@ -1309,9 +1320,15 @@ def _resolve_tools(names: list[str]) -> tuple[list, list[str]]:
 # dispatch these must always be available even if the orchestrator forwarded a
 # narrower list.
 _ESSENTIAL_DISPATCH_BUILTINS = ("artifact", "code_interpreter")
+# And on a plan step: the chainer hands every step its upstream steps' FULL output as an s3:// key with "Read it with
+# read_result_files" (plan-chainer ``_dependency_injection_text``), so a step that names a narrower tool list must still
+# have it. Without it a step read only the (truncated) preview and failed for want of the job ids in the full output,
+# or spent a sandbox run per JSON file just to read them (customer install 2026-11-24, plans m2c10spots / r2judge).
+# Read-only; the external principal path is still never widened.
+_PLAN_NODE_BUILTINS = ("read_result_files",)
 
 
-def _ensure_essential_builtins(tools: list, requested_tools, *, principal) -> list:
+def _ensure_essential_builtins(tools: list, requested_tools, *, principal, plan_node: bool = False) -> list:
     """Guarantee ``artifact`` + ``code_interpreter`` on an INTERNAL dispatch that
     named a specific, non-empty tool list.
 
@@ -1327,14 +1344,16 @@ def _ensure_essential_builtins(tools: list, requested_tools, *, principal) -> li
       * ``tools == []`` (pure-LLM node) and ``tools is None`` (full catalog,
         already includes both) go through other branches and are not passed here.
     The code_interpreter sandbox is created lazily on first use, so an unused
-    tool added here costs nothing.
+    tool added here costs nothing. A plan step (``plan_node=True``) also gets
+    ``read_result_files`` (``_PLAN_NODE_BUILTINS``), the tool the chainer tells
+    it to read its upstream steps' full output with.
     """
     if isinstance(principal, dict):
         return tools
     if not (isinstance(requested_tools, list) and requested_tools):
         return tools
     out = list(tools)
-    for name in _ESSENTIAL_DISPATCH_BUILTINS:
+    for name in _ESSENTIAL_DISPATCH_BUILTINS + (_PLAN_NODE_BUILTINS if plan_node else ()):
         t = _BUILTINS.get(name)
         if t is not None and t not in out:
             out.append(t)
@@ -2093,7 +2112,8 @@ async def _execute_plan_node(payload: dict):
     # therefore failed 100% — it could presign clips but not build/adopt the clip-gallery manifest
     # (session 1a4b98f2). Bind the sub-agent's defining code+artifact builtins here too. No-ops for
     # tools_list None (full catalog) / [] (pure-LLM) and for the external principal path.
-    resolved_tools = _ensure_essential_builtins(resolved_tools, tools_list, principal=payload.get("principal"))
+    resolved_tools = _ensure_essential_builtins(resolved_tools, tools_list, principal=payload.get("principal"),
+                                                plan_node=True)
 
     # Knowledge graph (the graph extension of project search): when the plan's turn ran in a graph-enabled
     # Project, the node gets the graph tools through the Search_Gateway with its own delegated Project_Token.
