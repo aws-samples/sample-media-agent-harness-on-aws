@@ -5070,6 +5070,24 @@ export class AgentInfraStack extends cdk.Stack {
           })
         : ec2.Vpc.fromLookup(this, "UiVpc", { isDefault: true });
 
+    // VPC Block Public Access (BPA) exclusion for the VPC this stack creates. With account-level BPA
+    // in `block-ingress` (or `block-bidirectional`) mode, IGW traffic is dropped except via NAT /
+    // egress-only IGWs — so these no-NAT public-IP tasks can't get replies from Secrets Manager or ECR
+    // (ResourceInitializationError ... context deadline exceeded), and CloudFront can't reach the ALB.
+    // `allow-bidirectional` because both directions are needed: task egress AND CloudFront -> ALB ingress
+    // (still limited to CloudFront's prefix list by the ALB security group). Exclusions can be created
+    // whether or not BPA is on, so this is a no-op in accounts without BPA. Only the stack-owned VPC is
+    // excluded; an imported VPC (`vpcId` / default) is the account owner's to exclude.
+    // Assumes exclusions are allowed (`ExclusionsAllowed: allowed`); an org declarative policy that
+    // disallows them fails this resource, in which case use `vpcId` with a VPC that has egress via NAT.
+    const uiVpcBpaExclusion =
+      !props.envConfig?.vpcId && props.envConfig?.createVpc
+        ? new ec2.CfnVPCBlockPublicAccessExclusion(this, "UiVpcBlockPublicAccessExclusion", {
+            vpcId: uiVpc.vpcId,
+            internetGatewayExclusionMode: "allow-bidirectional",
+          })
+        : undefined;
+
     // The proxy's container image is built and pushed by a kaniko job in
     // `.gitlab-ci.yml` (GitLab CI runners have no Docker daemon, so
     // `ecs.ContainerImage.fromAsset`'s local `docker build` doesn't work
@@ -5963,6 +5981,11 @@ export class AgentInfraStack extends cdk.Stack {
     // deploy that changes the distribution.)
     uiProxyService.service.node.addDependency(uiDistribution);
     capabilityApiService.node.addDependency(uiDistribution);
+    // Tasks need the BPA exclusion in place before they pull secrets/images (see uiVpcBpaExclusion).
+    if (uiVpcBpaExclusion) {
+      uiProxyService.service.node.addDependency(uiVpcBpaExclusion);
+      capabilityApiService.node.addDependency(uiVpcBpaExclusion);
+    }
 
     // The SPA: built by HarnessAssets' UI CodeBuild project when it built the proxy image, else the
     // prebuilt `ui/dist` (CI's `build` job, or `cd ui && npm run build` by hand).

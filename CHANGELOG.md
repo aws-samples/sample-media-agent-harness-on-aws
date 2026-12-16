@@ -7,6 +7,19 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [1.3.2] — installs succeed in accounts with VPC Block Public Access
+
+### Fixed
+- **A fresh install timed out in an account with VPC Block Public Access on.** `-c env=customer` builds a public VPC
+  with no NAT gateway, and account-level Block Public Access (`block-ingress` or `block-bidirectional`) drops its
+  internet-gateway traffic: the Fargate tasks could not reach Secrets Manager or ECR (`ResourceInitializationError
+  ... context deadline exceeded`), CloudFront could not reach the load balancer, and the stack never finished. The
+  stack now adds an `allow-bidirectional` exclusion for the VPC it creates, and both services wait for it. The load
+  balancer still admits only CloudFront, and nothing changes in an account without Block Public Access. A VPC you
+  pass with `-c vpcId=` (or the default VPC) is yours to exclude. If an organization policy disallows exclusions,
+  use `-c vpcId=` with a VPC that reaches the internet through a NAT gateway. Contributed in
+  [#4](https://github.com/aws-samples/sample-media-agent-harness-on-aws/pull/4).
+
 ## [1.3.1] — a fresh deploy succeeds, and every dependency is pinned
 
 ### Fixed

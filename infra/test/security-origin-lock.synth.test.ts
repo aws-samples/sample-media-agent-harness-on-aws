@@ -84,6 +84,22 @@ for (const env of ["staging", "prod", "sandbox", "customer"]) {
     assert.ok(deps.includes(distId), `${env}: ${id} depends on the distribution (cutover ordering)`);
   }
 
+  // ---- VPC Block Public Access exclusion: only on the stack-created VPC (customer), never imported ---
+  const bpa = res(t, "AWS::EC2::VPCBlockPublicAccessExclusion");
+  if (env === "customer") {
+    assert.equal(bpa.length, 1, `${env}: one BPA exclusion for the created VPC`);
+    const [bpaId, bpaRes] = bpa[0];
+    assert.equal(bpaRes.Properties.InternetGatewayExclusionMode, "allow-bidirectional");
+    assert.ok(JSON.stringify(bpaRes.Properties.VpcId).includes("UiVpc"), `${env}: excludes the stack's own VPC`);
+    assert.ok(!bpaRes.Properties.SubnetId, `${env}: VPC-scoped, not subnet-scoped`);
+    for (const [id, svc] of services) {
+      const deps = ([] as string[]).concat(svc.DependsOn ?? []);
+      assert.ok(deps.includes(bpaId), `${env}: ${id} waits for the BPA exclusion`);
+    }
+  } else {
+    assert.equal(bpa.length, 0, `${env}: no BPA exclusion on an imported VPC`);
+  }
+
   // ---- #3: no /dispatch behavior ---------------------------------------------------------------
   const patterns = (dist.Properties.DistributionConfig.CacheBehaviors as any[]).map((b) => b.PathPattern);
   assert.ok(!patterns.includes("/dispatch") && !patterns.some((p: string) => p.startsWith("/dispatch")),
