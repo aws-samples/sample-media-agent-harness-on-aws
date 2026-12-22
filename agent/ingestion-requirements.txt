@@ -4,4 +4,4 @@
 # These Lambdas decode USER uploads, so they take the advisory-free releases (pip-audit 2026-10).
 # Pillow: IngestTick's image Search_Rendition (design §12). pypdf: PDF text extraction (Requirement 16).
 pillow==13.0.0
-pypdf==6.21.4
+pypdf==7.2.0
