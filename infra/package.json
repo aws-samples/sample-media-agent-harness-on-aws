@@ -52,7 +52,7 @@
     "@aws-sdk/util-dynamodb": "^3.658.0",
     "@smithy/protocol-http": "^5.3.12",
     "@smithy/signature-v4": "^5.3.12",
-    "aws-cdk-lib": "~2.273.0",
+    "aws-cdk-lib": "~2.279.0",
     "cdk": "2.1146.0",
     "constructs": "^10.3.0"
   },
